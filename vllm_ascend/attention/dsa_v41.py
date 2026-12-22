@@ -39,6 +39,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     get_storage_block_size,
 )
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.rope_dsv4 import (
@@ -331,13 +332,6 @@ def _sk_cache_store_supported() -> bool:
     The kernel library is built for one SoC family, so a stack without the
     contract has no kernel for it and the call fails instead of falling back.
     """
-    import os
-
-    if os.environ.get("V41_A6_FP8") == "1":
-        # A6: the A5-built SK kernel rejects the packed fp8 index-cache store
-        # (aclnnInplaceCopy 561103). Fall back to the stride-aware Triton writer
-        # that the V4 cache path already runs on this stack.
-        return False
     return get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE)
 
 
@@ -781,12 +775,6 @@ class AscendDSAV41Impl:
                 window_size=attn.window_size,
                 sinks=attn.attn_sink,
                 softmax_scale=attn.softmax_scale,
-                compress_ratio=self.role.compress_ratio,
-                # v8: draft layers are built with topology=None (dspark.py:134)
-                index_topk=0 if self.topology is None else self.topology.index_topk,
-                # v9: computed once in build_a5_smla_metadata (request-level
-                # cache_kind), not re-derived from the role-level ratio here.
-                has_cmp_kv=getattr(self, "_a6_has_cmp_kv", None),
             )
         has_compressed = self.role.compress_ratio in (1, 2)
         # SparseFlashMla only accepts cmp_ratio in [1, 128], where 1 means "no
@@ -950,7 +938,6 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
-        self._v41_a6_fp8 = bool(getattr(self._device_backend, "IS_A6_FP8", False))
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -962,17 +949,6 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 f"({spec_window}) while the mask floors on the text config's ({window_size})."
             )
         query_metadata_size = V41_METADATA_BUFFER_SIZE if build_query_metadata else 0
-        # The packed A5 backend fills the QLI-shaped 1024-int32 buffer; the
-        # in-tree SparseFlashMla metadata operator instead writes a fixed number
-        # of int32 elements that the packaged operator ABI decides: CANN 9.2
-        # (A5) accepts 1024 and CANN 9.3 (A6) accepts 2048. The hardware profile
-        # carries that fact and is the only source; reading it here keeps a
-        # profile override live instead of frozen at import.
-        smla_metadata_size = 0
-        if build_query_metadata:
-            smla_metadata_size = (
-                query_metadata_size if self._uses_a5_packed_cache else get_current_hardware_profile().smla_metadata_size
-            )
         compressor_tokens = max_tokens if build_compressor_metadata else 0
         compressor_reqs = max_reqs if build_compressor_metadata else 0
         self._slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
@@ -984,7 +960,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._dspark_swa_lengths = None
         self._cache_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
-        self._smla_metadata = torch.zeros(smla_metadata_size, dtype=torch.int32, device=device)
+        # Both packed and in-tree SMLA metadata use the fixed 1024-int32 layout.
+        self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
@@ -1070,14 +1047,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         was_enabled = self._device_metadata_enabled
         was_in_graph = self._device_metadata_in_graph
         if in_graph and not self._uses_a5_packed_cache:
-            # The A5 packed backend is the validated capture path. The standard
-            # backend is A6's normal decode path (Model Runner V2 runs the full
-            # graph, so every step builds metadata in-graph); the capture is
-            # therefore allowed and only its replay correctness still needs
+            # The packed backend is the validated capture path. The standard
+            # backend still allows capture, but its replay correctness needs
             # on-card validation. Log once: this runs per cache group per step.
             logger.warning_once(
-                "V4.1 device metadata is captured without the A5 packed-cache backend; this is the "
-                "normal A6 path, and its replay correctness has not been validated on hardware yet."
+                "V4.1 device metadata is captured without the packed-cache backend; "
+                "its replay correctness has not been validated on hardware yet."
             )
         self.enable_device_metadata()
         self._device_metadata_in_graph = in_graph
@@ -1445,10 +1420,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         else:
             req.ori_win_left = max(0, window_size - 1)
             req.ori_win_right = 0
-        if req.ori_mask_mode == 4 and req.ori_sparse_indices is not None:
+        if (
+            req.ori_mask_mode == 4
+            and req.ori_sparse_indices is not None
+            and not (self._uses_a5_packed_cache and get_ascend_device_type() == AscendDeviceType.A6)
+        ):
             # v6: band mode owns visibility (window + ori_topk_length); an index
             # list is illegal there and its -1 padding traps the kernel
             # (MTE 95 / 507015).  Capture still hands one over for draft rows.
+            # A6's packed quant_mode=4 arch92 path requires the explicit list.
             req.ori_sparse_indices = None
         return max_ori_seq_len
 
@@ -1619,74 +1599,25 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         index_topk = int(_config_value(text_config, "index_topk"))
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
-        if (
+        is_a6 = get_ascend_device_type() == AscendDeviceType.A6
+        has_a5_smla_buffers = (
             self._uses_a5_packed_cache
             and req.cache_kind == "swa"
             and self._a5_smla_metadata is not None
             and self._a5_smla_length_rows is not None
-        ):
-
+        )
+        if has_a5_smla_buffers and not is_a6:
+            # A5 keeps the PR #92 packed-cache metadata path unchanged.
             def build_a5_smla_metadata() -> None:
                 if metadata_tokens == 0:
                     self._a5_smla_metadata.zero_()
                     return
                 length_rows = self._a5_smla_length_rows[:metadata_tokens]
                 assert self._device_backend is not None
-                if self._v41_a6_fp8:
-                    # A6 fp8 contract == the packaged operator's own names:
-                    # seqused_ori_kv / cmp_* / mask modes. This mirrors the
-                    # in-tree non-packed branch, which is the A6-shaped source of
-                    # truth, so the two paths cannot drift apart.
-                    # v9: single source of truth. metadata and compute must agree,
-                    # otherwise an SWA-only request gets has_cmp_kv=False here while
-                    # qsmla still passes cmp_* -> descAlignBuf invalid (507015).
-                    has_compressed = operator_ratio in (1, 2) and index_topk > 0
-                    self._a6_has_cmp_kv = has_compressed
-                    ori_kv_lens = req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens
-                    value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
-                        num_heads_q=n_local_heads,
-                        num_heads_kv=1,
-                        head_dim=head_dim,
-                        quant_mode=1,
-                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
-                        seqused_ori_kv=ori_kv_lens[: req.num_reqs].int().contiguous(),
-                        seqused_cmp_kv=(
-                            req.cache_seq_lens[: req.num_reqs].int().contiguous() if has_compressed else None
-                        ),
-                        cmp_residual_kv=req.cmp_residual if has_compressed else None,
-                        batch_size=req.num_reqs,
-                        max_seqlen_q=int(getattr(common, "max_query_len", 0)),
-                        max_seqlen_ori_kv=int(max_ori_seq_len),
-                        max_seqlen_cmp_kv=(req.max_cache_seq_len if has_compressed else 0),
-                        ori_topk=req.ori_sparse_indices.shape[-1] if req.ori_sparse_indices is not None else 0,
-                        ori_topk_length=req.ori_topk_length,
-                        cmp_topk=(index_topk if has_compressed else 0),
-                        # the delivered op only accepts cmp_ratio in [1, 128];
-                        # 0 means "no compression" but is rejected, so floor it.
-                        cmp_ratio=(operator_ratio if operator_ratio >= 1 else 1),
-                        ori_mask_mode=req.ori_mask_mode,
-                        cmp_mask_mode=(3 if has_compressed else 0),
-                        ori_win_left=req.ori_win_left,
-                        ori_win_right=req.ori_win_right,
-                        layout_q="TND",
-                        layout_kv="PA_BBND",
-                        has_ori_kv=True,
-                        has_cmp_kv=has_compressed,
-                    )
-                else:
-                    value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
-                        length_rows,
-                        length_rows,
-                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
-                        num_heads_q=64,
-                        num_heads_kv=1,
-                        head_dim=512,
-                        quant_mode=1,
-                        layout_q="TND",
-                        layout_kv="PA_BBND",
-                        has_ori_kv=True,
-                        has_cmp_kv=True,
-                    )
+                value = self._device_backend.build_smla_metadata(
+                    length_rows,
+                    cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                )
                 if self._a5_smla_metadata.numel() != value.numel():
                     self._a5_smla_metadata.resize_(value.numel())
                 self._a5_smla_metadata.copy_(value)
@@ -1698,6 +1629,109 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 DeviceMetadataStage.ATTENTION,
                 build_a5_smla_metadata,
             )
+        if has_a5_smla_buffers and is_a6:
+            # A6 arch92: one metadata buffer per compression ratio lets the SWA
+            # request state feed SWA-only and compressed layers with matching
+            # plans. A5 keeps the original single-buffer path above.
+            ratios = tuple(dict.fromkeys((0, *(_config_value(text_config, "compress_ratios", ()) or ()))))
+            # quant_mode=4 explicit-sparse-index contract: ori_topk is the
+            # index width (not 0), and the index list must stay.
+            ori_topk = (
+                int(req.ori_sparse_indices.shape[-1]) if req.ori_sparse_indices is not None else self._window_size
+            )
+            plans = getattr(self, "_a5_smla_plans", None)
+            plan_lengths = getattr(self, "_a5_smla_plan_lengths", None)
+            if plans is None or plan_lengths is None:
+                plans = self._a5_smla_plans = {}
+                plan_lengths = self._a5_smla_plan_lengths = {}
+            req.a5_smla_plans = {}
+            for plan_ratio in ratios:
+                plan_key = f"smla:a5:w{self._window_size}:c{plan_ratio}"
+                shared_plan = self.common_v41_smla_metadata.get(plan_key)
+                if shared_plan is not None:
+                    req.a5_smla_plans[plan_ratio] = shared_plan
+                    continue
+                if plan_ratio not in plans:
+                    plans[plan_ratio] = (
+                        self._a5_smla_metadata if plan_ratio == 0 else torch.empty_like(self._a5_smla_metadata)
+                    )
+                    plan_lengths[plan_ratio] = (
+                        torch.empty_like(self._a5_smla_length_rows),
+                        torch.empty_like(self._a5_smla_length_rows),
+                    )
+                plan_buffer = plans[plan_ratio]
+                plan_ori, plan_cmp = plan_lengths[plan_ratio]
+
+                def build_a5_smla_metadata(
+                    plan_ratio=plan_ratio,
+                    plan_buffer=plan_buffer,
+                    plan_ori=plan_ori,
+                    plan_cmp=plan_cmp,
+                ) -> None:
+                    if metadata_tokens == 0 or req.num_reqs == 0 or req.positions is None:
+                        plan_buffer.zero_()
+                        return
+                    positions = req.positions
+                    ori = plan_ori[:metadata_tokens]
+                    cmp = plan_cmp[:metadata_tokens]
+                    if req.ori_topk_length is not None:
+                        lengths = req.ori_topk_length[:metadata_tokens]
+                        ori[: lengths.shape[0]].copy_(lengths.reshape(-1, 1))
+                        if lengths.shape[0] < metadata_tokens:
+                            ori[lengths.shape[0] :].zero_()
+                    else:
+                        ori.copy_((positions[:metadata_tokens] + 1).clamp(0, self._window_size).reshape(-1, 1))
+                    if plan_ratio:
+                        rows = torch.arange(metadata_tokens, device=positions.device)
+                        ends = common.query_start_loc[1 : req.num_reqs + 1]
+                        owners = (rows[:, None] >= ends[None, :]).sum(-1).clamp_max(req.num_reqs - 1)
+                        visible = torch.minimum(positions[:metadata_tokens] + 1, req.seq_lens[owners]).clamp_min(0)
+                        visible = torch.where(rows < ends[-1], visible, 0)
+                        cmp.copy_(
+                            torch.div(visible, plan_ratio, rounding_mode="floor").clamp(0, index_topk).reshape(-1, 1)
+                        )
+                        seqused_cmp = torch.div(req.seq_lens, plan_ratio, rounding_mode="floor")
+                    else:
+                        cmp.zero_()
+                        seqused_cmp = None
+                    assert self._device_backend is not None
+                    # arch92's quant_mode=4 contract: explicit sparse indices
+                    # carry visibility; the delivered wrapper defaults supply
+                    # mask modes 0 and no residual KV.
+                    value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
+                        ori,
+                        cmp,
+                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        seqused_ori_kv=req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens,
+                        seqused_cmp_kv=seqused_cmp,
+                        batch_size=req.num_reqs,
+                        max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                        max_seqlen_ori_kv=max_ori_seq_len,
+                        max_seqlen_cmp_kv=(max(max_ori_seq_len // plan_ratio, 1) if plan_ratio else 0),
+                        num_heads_q=64,
+                        num_heads_kv=1,
+                        head_dim=512,
+                        quant_mode=get_current_hardware_profile().smla_quant_mode,
+                        ori_topk=ori_topk,
+                        cmp_topk=(index_topk if plan_ratio else 0),
+                        cmp_ratio=(plan_ratio if plan_ratio else 1),
+                        layout_q="TND",
+                        layout_kv="PA_BBND",
+                        has_ori_kv=True,
+                        has_cmp_kv=bool(plan_ratio),
+                    )
+                    if plan_buffer.numel() != value.numel():
+                        plan_buffer.resize_(value.numel())
+                    plan_buffer.copy_(value)
+
+                req.a5_smla_plans[plan_ratio] = self._publish_task(
+                    self.common_v41_smla_metadata,
+                    plan_key,
+                    plan_buffer,
+                    DeviceMetadataStage.ATTENTION,
+                    build_a5_smla_metadata,
+                )
+            req.smla_metadata = req.a5_smla_plans.get(0)
 
         if self._supports_device_ops and not self._uses_a5_packed_cache and req.cache_kind in {"swa", "long_kv"}:
             has_compressed = operator_ratio in (1, 2)
@@ -1733,7 +1767,6 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     layout_kv="PA_BBND",
                     has_ori_kv=True,
                     has_cmp_kv=has_compressed,
-                    metadata_size=get_current_hardware_profile().smla_metadata_size,
                 )
                 if self._smla_metadata.numel() != value.numel():
                     self._smla_metadata.resize_(value.numel())
@@ -1798,17 +1831,15 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
-                # The compute call selects the mode the same way: the delivered QLI v2 pair
-                # tiles its metadata for the operand format, so the two must agree. The
-                # candidate axis is cleared with the mode: compute passes no candidates on
-                # a HiFloat4 plane, so the metadata must not tile for any either.
-                quant_mode = self._device_backend.index_quant_mode()
-                hif4 = quant_mode == indexer_c4.HIF4_QUANT_MODE
+                # The metadata tiles for the operand format. The candidate axis is
+                # cleared for HiFloat4, whose folded plane is never built.
+                hif4 = indexer_c4.hif4_enabled()
                 candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = _config_value(text_config, "compress_ratios")
                 emits_candidates = (
                     ratios is not None
                     and not hif4
+                    and DeviceOperator.supports_dsa_candidate_filter()
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
@@ -1839,35 +1870,6 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         layout_k="PA_BBND",
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
-                    )
-                    # The delivered metadata length follows the kernel tiling
-                    # (not the 1024-int32 A5 layout), so match it first.
-                    if self._qli_metadata.numel() != value.numel():
-                        self._qli_metadata.resize_(value.numel())
-                    self._qli_metadata.copy_(value)
-            elif DeviceOperator.get_dsa_lightning_indexer_op() is not None:
-                # The delivered quant_lightning_indexer kernel has its own
-                # metadata operator and rejects the in-tree 1024-int32 layout.
-                # Its output length follows the tiling parameters (1288 for a
-                # single request), so resize the published buffer to the
-                # operator's size before copying instead of assuming one.
-                def build_qli_metadata() -> None:
-                    value = DeviceOperator.get_dsa_lightning_indexer_metadata_op(
-                        num_heads_q=int(_config_value(text_config, "index_n_heads")),
-                        num_heads_k=1,
-                        head_dim=int(_config_value(text_config, "index_head_dim")),
-                        topk=index_topk,
-                        quant_mode=DeviceOperator.get_dsa_indexer_quant_mode(),
-                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
-                        seqused_k=req.cache_seq_lens,
-                        cmp_residual_k=residual,
-                        batch_size=req.num_reqs,
-                        max_seqlen_q=int(getattr(common, "max_query_len", 0)),
-                        max_seqlen_k=req.max_cache_seq_len,
-                        layout_q="TND",
-                        layout_k="PA_BBND",
-                        mask_mode=3,
-                        cmp_ratio=req.compress_ratio,
                     )
                     if self._qli_metadata.numel() != value.numel():
                         self._qli_metadata.resize_(value.numel())

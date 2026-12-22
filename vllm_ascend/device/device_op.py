@@ -57,16 +57,13 @@ else:
 class BaseDeviceAdaptor:
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
-        """Return the packed-cache ABI implementation, or use standard caches.
-
-        A6 speaks the 608-byte fp8 page, not A5's 544/320 packed layout. Off by
-        default: the bf16 + indexer-fp8 path must stay byte-identical.
-        """
-        if os.environ.get("V41_A6_FP8") == "1":
-            from vllm_ascend.models.deepseek_v41.a6_packed_cache import A6PackedCacheOps
-
-            return A6PackedCacheOps
+        """Return the packed-cache ABI implementation, or use standard caches."""
         return None
+
+    @staticmethod
+    def supports_dsa_candidate_filter() -> bool:
+        """Whether the active indexer operator implements folded candidate filtering."""
+        return True
 
     @staticmethod
     def get_dsa_lightning_indexer_op():
@@ -740,6 +737,11 @@ class BaseDeviceAdaptor:
         in INT8 quant mode (QUANT_MODE_INT8 = 2 in
         csrc/attention/quant_lightning_indexer_v2)."""
         return 2
+
+    @staticmethod
+    def get_dsa_indexer_compute_quant_mode() -> int:
+        """Quant mode passed to the indexer compute operator."""
+        return BaseDeviceAdaptor.get_dsa_indexer_quant_mode()
 
     @staticmethod
     def prepare_dsa_indexer_weights(weights):
@@ -1639,6 +1641,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return 1
 
     @staticmethod
+    def get_dsa_indexer_compute_quant_mode() -> int:
+        """A5: the compute operator consumes the pre-quantized query in mode 1;
+        only HiFloat4 needs its own mode (QUANT_MODE_HIF4 = 6)."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.hif4_enabled():
+            return indexer_c4.quant_mode()
+        return 1
+
+    @staticmethod
     def prepare_dsa_indexer_weights(weights):
         """A5: cast indexer weights to float32 (fp8 scale format needs float)."""
         return weights.float()
@@ -2089,22 +2101,43 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
 
 class A6DeviceAdaptor(BaseDeviceAdaptor):
-    """A6 adaptations: base behaviour plus the fp8 indexer family.
+    """A6 adaptations on top of the shared packed V4.1 cache ABI.
 
-    Everything the DSA path needs that differs from the base adaptor is decided
-    by one axis: this profile runs the fp8 indexer KV plan (``indexer_kv_dtype
-    == "fp8"``) and therefore carries the A5-shaped compressed cache, i.e. an
-    ``indexer_full_cache`` filled by the fused ``indexer_compress_epilog_v2``.
-    The base adaptor instead does int8 quantisation plus two separate
-    ``npu_scatter_nd_update_sk`` calls, which the A6 host stack rejects
-    (``updates dtype DT_INT8``) and which would also leave the fp8 cache empty.
-
-    FP8 preparation delegates to A5; BF16 indexer uses the existing V2 binding
-    and sparse attention calls CANN 9.3 through the custom Torch binding.
-    MoE unpermute preserves the invalid routing indices used by CANN. Other
-    operations retain the base behaviour, including the weight layouts validated
-    with the A6 kernels.
+    The V4.1 cache planes, indexer compute and sparse attention reuse the A5
+    packed-cache implementation. A6 supplies its own operator quant modes and
+    runs plain QLI without the folded candidate filter. The remaining
+    delivered-op and layout overrides cover the older DeepSeek-V4 path.
     """
+
+    @staticmethod
+    def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
+        return A5DeviceAdaptor.get_dsv41_packed_cache_ops()
+
+    @staticmethod
+    def supports_dsa_candidate_filter() -> bool:
+        # A6 runs plain QLI without the folded candidate-block plane.
+        return False
+
+    @staticmethod
+    def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
+        """A6 routes partial RoPE through the delivered CANN 9.3 op.
+
+        The in-tree ``_C_ascend.inplace_partial_rotary_mul`` entry fails on A6
+        with ``aclnnInplacePartialRotaryMul`` EZ1001 / null executor (the A5
+        op_api binary does not carry the A6 executor), while the delivered
+        ``cann_ops_transformer`` op has been verified on A6 card 0 for the
+        kv/q/indexer shapes. Its schema has no ``negate_sin``: pass the
+        already-negated sine for the inverse call, as the A5 contract does.
+        """
+        from vllm_ascend.device.delivered_op import delivered_op_or_none
+
+        fn = delivered_op_or_none("inplace_partial_rotary_mul")
+        if fn is None:
+            return BaseDeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=start, end=end, inverse=inverse)
+        work = x.unsqueeze(-2) if x.ndim == 2 else x
+        work = work.unsqueeze(1) if work.ndim == 3 else work
+        fn(work, cos, -sin if inverse else sin, rotary_mode="interleave", partial_slice=[start, end])
+        return x
 
     @staticmethod
     def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
@@ -2115,11 +2148,19 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def get_dsa_indexer_quant_mode() -> int:
-        # A6 跑 fp8 indexer plan（--attention_config.indexer_kv_dtype fp8），indexer cache 是
-        # A5-shape 压缩 fp8 cache，因此量化口径与 A5 一致（QUANT_MODE_FP8 = 1）。
-        # in-tree QLI v2 在 A6 上只编了 arch22(INT8) 内核，fp8 调用必须走交付包
-        # （见 get_dsa_lightning_indexer_op），所以这里保持 A5 口径。
-        return A5DeviceAdaptor.get_dsa_indexer_quant_mode()
+        # A6 V4.1 uses the packed MXFP4/HiF4 indexer cache regardless of the
+        # served ``indexer_kv_dtype`` flag; metadata and compute must agree.
+        from vllm_ascend.device import indexer_c4
+
+        return indexer_c4.quant_mode()
+
+    @staticmethod
+    def get_dsa_indexer_compute_quant_mode() -> int:
+        # Same mode as the metadata operator: MXFP4 -> 5, HiF4 -> 6. A5 keeps
+        # its own mode-1 packed compute path.
+        from vllm_ascend.device import indexer_c4
+
+        return indexer_c4.quant_mode()
 
     @staticmethod
     def prepare_dsa_indexer_weights(weights):
